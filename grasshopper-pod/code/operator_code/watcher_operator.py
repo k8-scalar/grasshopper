@@ -87,7 +87,13 @@ class Watcher:
 
             for entry in from_entries:
                 labelset = Watcher.parse_networkpolicypeer_field(entry, policy_namespace)
-                for port in ports:
+                # No ports = all ports (k8s NetworkPolicy semantics): one allow
+                # entry with port and protocol None. rule_from() turns it into the
+                # VXLAN port where the traffic is encapsulated (cross-project, or
+                # --intra-project-encapsulation vxlan), else into an any-protocol,
+                # any-port rule. Without this, a port-less rule produced no allow
+                # entry, split() no sub-policy, and the policy no SG rule at all.
+                for port in (ports or [{}]):
                     traffic = Traffic(INGRESS, port.get("port"), port.get("protocol"))
                     allow_list.append((labelset, traffic))
         return allow_list
@@ -101,7 +107,13 @@ class Watcher:
 
             for entry in to_entries:
                 labelset = Watcher.parse_networkpolicypeer_field(entry, policy_namespace)
-                for port in ports:
+                # No ports = all ports (k8s NetworkPolicy semantics): one allow
+                # entry with port and protocol None. rule_from() turns it into the
+                # VXLAN port where the traffic is encapsulated (cross-project, or
+                # --intra-project-encapsulation vxlan), else into an any-protocol,
+                # any-port rule. Without this, a port-less rule produced no allow
+                # entry, split() no sub-policy, and the policy no SG rule at all.
+                for port in (ports or [{}]):
                     traffic = Traffic(EGRESS, port.get("port"), port.get("protocol"))
                     allow_list.append((labelset, traffic))
         return allow_list
