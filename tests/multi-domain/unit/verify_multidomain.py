@@ -123,10 +123,13 @@ check("Row1 (same-project, native): target is the peer's SG", rule1.target is sg
 check("Row1 (same-project, native): traffic port is the policy's real port (80)", rule1.traffic.port == 80)
 check("Row1 (same-project, native): protocol unchanged (tcp)", rule1.traffic.protocol == "tcp")
 
-# Row 2: same project, intra-project VXLAN toggle ON -> SG reference (unchanged), VXLAN port.
+# Row 2: same project, intra-project VXLAN toggle ON -> peer node IP /32, VXLAN port. Not a
+# remote_group_id: that would also admit the group's allowed-address-pairs (0.0.0.0/0 on
+# Calico workers), i.e. the VXLAN port from anywhere.
 network_mode.configure(network_mode.ENCAPSULATION_VXLAN, 4789)
 rule2 = SecurityGroupModulePNS.rule_from(pol, n_same, m_same)
-check("Row2 (same-project, vxlan toggle): target still the peer's SG", rule2.target is sg_m_same)
+check("Row2 (same-project, vxlan toggle): target is a CIDR, not the peer's SG", isinstance(rule2.target, CIDR))
+check("Row2 (same-project, vxlan toggle): CIDR is peer's internal_ip/32", rule2.target.cidr == "10.0.1.11/32")
 check("Row2 (same-project, vxlan toggle): traffic port becomes VXLAN port (4789)", rule2.traffic.port == 4789)
 check("Row2 (same-project, vxlan toggle): protocol becomes udp", rule2.traffic.protocol == "udp")
 network_mode.configure(network_mode.ENCAPSULATION_NATIVE, 4789)  # reset toggle

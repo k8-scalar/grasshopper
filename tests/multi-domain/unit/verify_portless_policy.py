@@ -144,6 +144,7 @@ with mock.patch.object(OpenStackClient, "for_project") as for_project:
     network_mode.configure(network_mode.ENCAPSULATION_NATIVE, 4789)
 body = neutron.create_security_group_rule.call_args[0][0]["security_group_rule"] if neutron.create_security_group_rule.called else {}
 check("vxlan: one Neutron call for udp 4789", (body.get("protocol"), body.get("port_range_min"), body.get("port_range_max")) == ("udp", 4789, 4789))
-check("vxlan: remote is the peer's SG", body.get("remote_group_id") == "sg-m-same-id")
+check("vxlan: remote is the peer's node IP /32", body.get("remote_ip_prefix") == "10.0.1.11/32")
+check("vxlan: no remote_group_id (it would admit the group's allowed-address-pairs)", "remote_group_id" not in body)
 
 report_and_exit()
