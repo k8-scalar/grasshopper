@@ -141,10 +141,10 @@ class SecurityGroupModulePNS(SecurityGroupModule):
         port-less allow entry (a NetworkPolicy rule without `ports`) whose
         traffic is not VXLAN-encapsulated: same project in native mode, or a
         CIDR peer (always its literal port). Such a rule would have to open
-        all traffic, which Grasshopper never does - see PORTLESS_NATIVE. The target
-        (SG reference vs CIDR) and traffic (real port vs VXLAN port) depend on
-        whether n and m are in the same OpenStack project - see network_mode.py
-        and the rule-shape table in the design doc for this feature.
+        all traffic, which Grasshopper never does - see PORTLESS_NATIVE. Shapes:
+        VXLAN-tunneled (cross-project, or same project in vxlan mode): peer node
+        IP /32 on the VXLAN port; same project in native mode: the peer's SG on
+        the real pod port (pod IPs are only matchable by group membership).
         """
         A, traffic = pol.allow[0]
         if isinstance(A, CIDR):
@@ -156,22 +156,22 @@ class SecurityGroupModulePNS(SecurityGroupModule):
         n_canon = ClusterState.get_node(n.name) or n
         m_canon = ClusterState.get_node(m.name) or m
 
-        if n_canon.project != m_canon.project:
-            # Cross-project: remote_group_id is not permitted across OpenStack
-            # projects, and this traffic is VXLAN-tunneled regardless of any
-            # setting - only the peer's real Node IP and the VXLAN port are ever
-            # visible to OpenStack's security-group enforcement at this hop.
+        if n_canon.project != m_canon.project or \
+                network_mode.intra_project_encapsulation == network_mode.ENCAPSULATION_VXLAN:
+            # VXLAN-tunneled traffic: cross-project always, same project with
+            # --intra-project-encapsulation vxlan. The SG only ever sees UDP on the
+            # VXLAN port with the peer's real node IP as source, so the rule targets
+            # exactly that address (peer-node-IP/32), never a remote_group_id:
+            # cross-project, Neutron forbids remote_group_id; same project, a
+            # remote_group_id rule also admits every allowed-address-pair of the
+            # group's ports, and Calico workers carry 0.0.0.0/0 there - so one such
+            # rule would admit the VXLAN port from any address and void segment
+            # isolation (measured on the KUL cluster).
             if not m_canon.internal_ip:
                 raise Exception(
-                    f"Cannot build cross-project rule to node {m_canon.name}: no internal_ip known for it."
+                    f"Cannot build a VXLAN rule to node {m_canon.name}: no internal_ip known for it."
                 )
             return Rule(CIDR(f"{m_canon.internal_ip}/32"), SecurityGroupModulePNS._vxlan_traffic(traffic))
-
-        if network_mode.intra_project_encapsulation == network_mode.ENCAPSULATION_VXLAN:
-            # Same project, but Calico itself is VXLAN-encapsulated: remote_group_id
-            # still works (a node's own IP is inherently a member of its own SG),
-            # but the real pod port is equally invisible here, so it's substituted too.
-            return Rule(SecurityGroupModulePNS.SGn(m), SecurityGroupModulePNS._vxlan_traffic(traffic))
 
         if traffic.port is None:
             return None
