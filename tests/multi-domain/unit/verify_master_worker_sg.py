@@ -149,12 +149,16 @@ def has_179(rules, direction, remote_group=None, remote_ip=None):
 
 worker_a_id = created_sgs[(PROJ_A, "workerSG")]["id"]
 master_a_id = created_sgs[(PROJ_A, "masterSG")]["id"]
-check("masterSG has BOTH egress and ingress 179 to/from same-project workerSG",
-      has_179(same_project_rules, "egress", remote_group=worker_a_id) and has_179(same_project_rules, "ingress", remote_group=worker_a_id))
+# Same project: egress via the peer SG, ingress via the peer node's IP /32 - an ingress
+# remote_group_id would also admit the group's allowed-address-pairs (0.0.0.0/0 on Calico nodes).
+check("masterSG has BOTH egress 179 to same-project workerSG and ingress 179 from worker-a1's IP",
+      has_179(same_project_rules, "egress", remote_group=worker_a_id) and has_179(same_project_rules, "ingress", remote_ip="10.0.1.10/32"))
+check("same-project ingress rules never use remote_group_id",
+      not any(r[2] == "ingress" and r[5] for r in created_rules if r[0] == PROJ_A))
 
 worker_a_rules = [r for r in created_rules if r[0] == PROJ_A and r[1] == worker_a_id]
-check("workerSG (proj-a) has BOTH egress and ingress 179 to/from masterSG",
-      has_179(worker_a_rules, "egress", remote_group=master_a_id) and has_179(worker_a_rules, "ingress", remote_group=master_a_id))
+check("workerSG (proj-a) has BOTH egress 179 to masterSG and ingress 179 from master-1's IP",
+      has_179(worker_a_rules, "egress", remote_group=master_a_id) and has_179(worker_a_rules, "ingress", remote_ip="10.0.1.1/32"))
 
 check("cross-project masterSG has BOTH egress and ingress 179 via CIDR to proj-b workers",
       has_179(cross_rules_on_master, "egress") and has_179(cross_rules_on_master, "ingress"))
