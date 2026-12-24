@@ -180,14 +180,18 @@ check("masterSG created in exactly one project ('default')",
       [k for k in created_sgs if k[1] == "masterSG"] == [("default", "masterSG")])
 check("workerSG created in exactly one project ('default')",
       [k for k in created_sgs if k[1] == "workerSG"] == [("default", "workerSG")])
-check("master<->worker rules use remote_group_id (the same-project shape)",
-      any(r[2] is not None for r in created_rules))
-# A few rules legitimately target 0.0.0.0/0 ("to any" - SSH/DNS/HTTPS), unrelated
-# to multi-domain. What must NEVER appear in a single-project deployment is a
-# CIDR tied to a SPECIFIC peer node's own IP (/32) - that shape only exists for
-# the cross-project branch, which a single "default" project can never reach.
-check("no rule targets a specific peer node's IP via CIDR (the cross-project-only shape)",
-      not any(r[3] and r[3] != "0.0.0.0/0" for r in created_rules))
+# Same project: egress rules use remote_group_id; ingress rules target the peer
+# nodes' IPs (/32), because an ingress remote_group_id also admits the group's
+# allowed-address-pairs (0.0.0.0/0 on Calico nodes), i.e. every source.
+check("master<->worker egress rules use remote_group_id (the same-project shape)",
+      any(r[1] == "egress" and r[2] is not None for r in created_rules))
+check("no ingress rule uses remote_group_id",
+      not any(r[1] == "ingress" and r[2] is not None for r in created_rules))
+peer_ips = {"10.0.0.1/32", "10.0.0.10/32", "10.0.0.11/32"}
+check("ingress rules target only 0.0.0.0/0 or a cluster node's own IP /32",
+      all(r[3] in peer_ips | {"0.0.0.0/0"} for r in created_rules if r[1] == "ingress"))
+check("workers' ingress admits the master's IP /32, masterSG's admits each worker's",
+      {r[3] for r in created_rules if r[1] == "ingress"} >= peer_ips)
 
 
 # ============================================================

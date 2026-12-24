@@ -301,8 +301,10 @@ def create_master_and_workerSG():
     project, nor referencing a remote_group_id across projects - so:
       - masterSG/workerSG are created and attached PER PROJECT (only in
         projects that actually have a matching node).
-      - Same-project master<->worker rules keep using remote_group_id,
-        unchanged from the single-project case.
+      - Same-project master<->worker INGRESS rules use CIDR of each peer
+        node's IP too (egress keeps remote_group_id): a remote_group_id also
+        matches the group's allowed-address-pairs, 0.0.0.0/0 on Calico nodes,
+        so an ingress rule "from masterSG" would admit every source.
       - Cross-project master<->worker rules use CIDR of each individual peer
         node's real IP instead - the raw-port rules above are for
         control-plane services that talk over the node's own network stack
@@ -401,15 +403,28 @@ def create_master_and_workerSG():
         master_sg = master_sgs[master_project]
         for worker_project, workers in workers_by_project.items():
             worker_sg = worker_sgs[worker_project]
+            master_ips = [f"{ip}/32" for _, ip in masters if ip]
+            worker_ips = [f"{ip}/32" for _, ip in workers if ip]
             if master_project == worker_project:
-                add_rules_to_security_group(master_sg["id"], MASTER_SG_RULES, worker_sg["id"], project_key=master_project)
-                add_rules_to_security_group(worker_sg["id"], WORKER_SG_RULES, master_sg["id"], project_key=worker_project)
-                if network_mode.intra_project_encapsulation == network_mode.ENCAPSULATION_VXLAN:
-                    add_rules_to_security_group(master_sg["id"], vxlan_rules, worker_sg["id"], project_key=master_project)
-                    add_rules_to_security_group(worker_sg["id"], vxlan_rules, master_sg["id"], project_key=worker_project)
+                # Same project: INGRESS rules target the peer nodes' IPs (/32),
+                # never the peer SG. A remote_group_id matches the group's ports'
+                # fixed IPs AND their allowed-address-pairs, and Calico nodes carry
+                # 0.0.0.0/0 there - so "ingress from masterSG" admitted every source
+                # (measured: it opened the VXLAN port of every worker in the project
+                # to every node, voiding segment isolation). EGRESS keeps the
+                # remote_group_id: it widens only what a node may send, which
+                # cannot break isolation (the receiver's ingress decides).
+                for sg, rules, peer_sg, peer_ips in (
+                    (master_sg, MASTER_SG_RULES, worker_sg, worker_ips),
+                    (worker_sg, WORKER_SG_RULES, master_sg, master_ips),
+                ):
+                    rules = rules + (vxlan_rules if network_mode.intra_project_encapsulation
+                                     == network_mode.ENCAPSULATION_VXLAN else [])
+                    add_rules_to_security_group(
+                        sg["id"], [r for r in rules if r["direction"] == "egress"], peer_sg["id"], project_key=master_project)
+                    add_cidr_rules_to_security_group(
+                        sg["id"], [r for r in rules if r["direction"] == "ingress"], peer_ips, project_key=master_project)
             else:
-                master_ips = [f"{ip}/32" for _, ip in masters if ip]
-                worker_ips = [f"{ip}/32" for _, ip in workers if ip]
                 add_cidr_rules_to_security_group(master_sg["id"], MASTER_SG_RULES, worker_ips, project_key=master_project)
                 add_cidr_rules_to_security_group(worker_sg["id"], WORKER_SG_RULES, master_ips, project_key=worker_project)
                 # Cross-project always needs VXLAN, unconditionally - no toggle check.
