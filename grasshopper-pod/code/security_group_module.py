@@ -8,6 +8,12 @@ from locking.lockmanager2 import LockManager
 import network_mode
 import threading
 
+# Why a port-less allow entry (a NetworkPolicy rule without `ports`) gets no SG
+# rule where its traffic is not VXLAN-encapsulated.
+PORTLESS_NATIVE = ("the policy rule lists no ports and this traffic is not VXLAN-encapsulated "
+                   "(same project in native mode, a CIDR peer, or PLS mode); Grasshopper never "
+                   "opens an all-traffic rule. List ports, or run with --intra-project-encapsulation vxlan.")
+
 
 
 class SecurityGroupModule(ABC):
@@ -95,8 +101,11 @@ class SecurityGroupModulePNS(SecurityGroupModule):
         if n == m:
             print(f"SGMod: Cannot add connection from {n.name} to itself in PNS mode.")
             return
+        rule: Rule | None = SecurityGroupModulePNS.rule_from(pol, n, m)
+        if rule is None:
+            print(f"SGMod: Not adding connection from {n.name} to {m_desc} - {PORTLESS_NATIVE}")
+            return
         print(f"SGMod: Adding connection from {n.name} to {m_desc}")
-        rule: Rule = SecurityGroupModulePNS.rule_from(pol, n, m)
         if rule not in SecurityGroupModulePNS.SGn(n).remotes:
             SecurityGroupModule.add_rule_to_remotes(SecurityGroupModulePNS.SGn(n), rule)
 
@@ -114,22 +123,27 @@ class SecurityGroupModulePNS(SecurityGroupModule):
                 f"SGMod: another policy still requires traffic from node {n.name} to {m_desc}"
             )
             return
-        SecurityGroupModule.remove_rule_from_remotes(
-            SecurityGroupModulePNS.SGn(n), SecurityGroupModulePNS.rule_from(pol, n, m)
-        )
+        rule = SecurityGroupModulePNS.rule_from(pol, n, m)
+        if rule is None:  # never added (see SG_add_conn)
+            return
+        SecurityGroupModule.remove_rule_from_remotes(SecurityGroupModulePNS.SGn(n), rule)
         print(f"SGMod: removed rule from {SecurityGroupModulePNS.SGn(n).name}")
 
     @staticmethod
-    def rule_from(pol: Policy, n: Node, m: Node) -> Rule:
+    def rule_from(pol: Policy, n: Node, m: Node) -> Rule | None:
         """
-        Builds the Rule for the connection n -> m allowed by pol. The target
+        Builds the Rule for the connection n -> m allowed by pol, or None for a
+        port-less allow entry (a NetworkPolicy rule without `ports`) whose
+        traffic is not VXLAN-encapsulated: same project in native mode, or a
+        CIDR peer (always its literal port). Such a rule would have to open
+        all traffic, which Grasshopper never does - see PORTLESS_NATIVE. The target
         (SG reference vs CIDR) and traffic (real port vs VXLAN port) depend on
         whether n and m are in the same OpenStack project - see network_mode.py
         and the rule-shape table in the design doc for this feature.
         """
         A, traffic = pol.allow[0]
         if isinstance(A, CIDR):
-            return Rule(A, traffic)
+            return None if traffic.port is None else Rule(A, traffic)
 
         # Resolve the canonical Node instances - n/m as passed in may be disposable
         # ad hoc instances (e.g. built fresh from a pod event) that never carry a
@@ -154,6 +168,8 @@ class SecurityGroupModulePNS(SecurityGroupModule):
             # but the real pod port is equally invisible here, so it's substituted too.
             return Rule(SecurityGroupModulePNS.SGn(m), SecurityGroupModulePNS._vxlan_traffic(traffic))
 
+        if traffic.port is None:
+            return None
         return Rule(SecurityGroupModulePNS.SGn(m), traffic)
 
     @staticmethod
@@ -317,5 +333,7 @@ class SecurityGroupModulePLS(SecurityGroupModule):
             rule: Rule | The created rule from the splitted policy.
         """
         A, traffic = spol.allow[0]
+        if traffic.port is None:  # PLS never encapsulates: a port-less rule would open all traffic
+            return None
         return Rule(A if isinstance(A, CIDR) else ClusterState.get_security_group(SecurityGroupModulePLS.SGn(A)), traffic)
 

@@ -8,14 +8,18 @@ connection it allows stayed blocked (found live on the KUL cluster, where
 TeaStore/Online Boutique's namespace-isolation policies list no ports).
 
 With the fix, a port-less rule becomes one allow entry with port and protocol
-None, and rule_from() shapes it like any other: the VXLAN port wherever the
-traffic is encapsulated (cross-project, or --intra-project-encapsulation
-vxlan), else an any-protocol, any-port rule.
+None. rule_from() turns it into the VXLAN-port rule wherever the traffic is
+encapsulated (cross-project, or --intra-project-encapsulation vxlan), where the
+pod port never reaches the SG anyway. Where it is not encapsulated (same
+project in native mode, a CIDR peer, PLS mode) it makes NO rule: Grasshopper
+never opens an all-traffic rule, and says so in the log.
 
 Run with: python verify_portless_policy.py
 """
 import os
 import unittest.mock as mock
+from contextlib import redirect_stdout
+import io
 
 import _bootstrap
 from _bootstrap import check, report_and_exit
@@ -24,7 +28,7 @@ from classes import Node, SecurityGroup, CIDR
 from cluster_state import ClusterState
 import network_mode
 from openstackfiles.openstack_client import OpenStackClient
-from security_group_module import SecurityGroupModulePNS, SecurityGroupModule
+from security_group_module import SecurityGroupModulePNS, SecurityGroupModulePLS, SecurityGroupModule
 from watchdog import WatchDog
 from operator_code.watcher_operator import Watcher
 
@@ -99,10 +103,13 @@ sg_m_cross = SecurityGroup(id="sg-m-cross-id", name="SG_m-cross", project="proj-
 for sg in (sg_n, sg_m_same, sg_m_cross):
     ClusterState.add_security_group(sg)
 
-r_native = SecurityGroupModulePNS.rule_from(pol_in, n, m_same)
-check("same-project, native: target is the peer's SG", r_native.target is sg_m_same)
-check("same-project, native: port and protocol stay None (all traffic)",
-      r_native.traffic.port is None and r_native.traffic.protocol is None)
+check("same-project, native: no rule (never all traffic)", SecurityGroupModulePNS.rule_from(pol_in, n, m_same) is None)
+check("same-project, native: a ported policy still gets its real-port rule",
+      SecurityGroupModulePNS.rule_from(ported, n, m_same).traffic.port == 80)
+cidr_pol = Watcher.create_policy_from_policy_dict(pol_dict({"from": [{"ipBlock": {"cidr": "10.9.0.0/16"}}]}))
+check("CIDR peer without ports: no rule (literal port, never all traffic)",
+      SecurityGroupModulePNS.rule_from(cidr_pol, n, None) is None)
+check("PLS mode, port-less: no rule (PLS never encapsulates)", SecurityGroupModulePLS.rule_from(pol_in) is None)
 
 network_mode.configure(network_mode.ENCAPSULATION_VXLAN, 4789)
 r_vxlan = SecurityGroupModulePNS.rule_from(pol_in, n, m_same)
@@ -116,18 +123,27 @@ check("cross-project: CIDR of the peer's node IP", isinstance(r_cross.target, CI
 check("cross-project: VXLAN port 4789/udp", (r_cross.traffic.port, r_cross.traffic.protocol) == (4789, "udp"))
 
 # ============================================================
-# Scenario C: the Neutron call for a native port-less rule is all-traffic
+# Scenario C: SG_add_conn sends nothing to Neutron for a native port-less
+# entry and logs why; in vxlan mode it creates the 4789/udp rule
 # ============================================================
-print("\n=== Scenario C: Neutron request body for an all-traffic rule ===")
+print("\n=== Scenario C: what SG_add_conn sends to Neutron ===")
 neutron = mock.MagicMock()
 neutron.create_security_group_rule.return_value = {"security_group_rule": {"id": "rule-1"}}
 with mock.patch.object(OpenStackClient, "for_project") as for_project:
     for_project.return_value.get_neutron.return_value = neutron
-    SecurityGroupModule.add_rule_to_remotes(sg_n, r_native)
-body = neutron.create_security_group_rule.call_args[0][0]["security_group_rule"]
-check("protocol None (any protocol)", body["protocol"] is None)
-check("no port range (all ports)", body["port_range_min"] is None and body["port_range_max"] is None)
-check("remote is the peer's SG", body.get("remote_group_id") == "sg-m-same-id")
-check("rule recorded on the SG", r_native in sg_n.remotes)
+    out = io.StringIO()
+    with redirect_stdout(out):
+        SecurityGroupModulePNS.SG_add_conn(pol_in, n, m_same)
+    check("native: no Neutron call", not neutron.create_security_group_rule.called)
+    check("native: no rule recorded on the SG", len(sg_n.remotes) == 0)
+    check("native: the log says why", "Not adding connection" in out.getvalue() and "lists no ports" in out.getvalue())
+    SecurityGroupModulePNS.SG_remove_conn(pol_in, n, m_same)  # must not crash on the rule that was never added
+    check("native: removing the never-added connection makes no Neutron call", not neutron.delete_security_group_rule.called)
+    network_mode.configure(network_mode.ENCAPSULATION_VXLAN, 4789)
+    SecurityGroupModulePNS.SG_add_conn(pol_in, n, m_same)
+    network_mode.configure(network_mode.ENCAPSULATION_NATIVE, 4789)
+body = neutron.create_security_group_rule.call_args[0][0]["security_group_rule"] if neutron.create_security_group_rule.called else {}
+check("vxlan: one Neutron call for udp 4789", (body.get("protocol"), body.get("port_range_min"), body.get("port_range_max")) == ("udp", 4789, 4789))
+check("vxlan: remote is the peer's SG", body.get("remote_group_id") == "sg-m-same-id")
 
 report_and_exit()

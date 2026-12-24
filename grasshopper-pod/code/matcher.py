@@ -1,6 +1,6 @@
 from classes import CIDR, LabelSet, Node, Policy
 from cluster_state import ClusterState
-from security_group_module import SecurityGroupModulePNS, SecurityGroupModulePLS
+from security_group_module import SecurityGroupModulePNS, SecurityGroupModulePLS, PORTLESS_NATIVE
 from abc import ABC, abstractmethod
 from locking.lockmanager2 import LockManager
 
@@ -153,6 +153,9 @@ class PLSMatcher(Matcher):
 
             sg = ClusterState.get_security_group(SecurityGroupModulePLS.SGn(spol.sel))
             rule = SecurityGroupModulePLS.rule_from(spol)
+            if rule is None:
+                print(f"PLS: not adding a rule for {spol.name} - {PORTLESS_NATIVE}")
+                return
 
             SecurityGroupModulePLS.add_rule_to_remotes(sg, rule)
 
@@ -170,8 +173,8 @@ class PLSMatcher(Matcher):
         print(f"PLS: SG_config: removing spol: {spol}")
         sg = ClusterState.get_security_group(SecurityGroupModulePLS.SGn(spol.sel))
         rule = SecurityGroupModulePLS.rule_from(spol)
-        
-        if sg:
+
+        if sg and rule is not None:
             print(f"Removing rule {rule.id} from sg {sg.name}")
             SecurityGroupModulePLS.remove_rule_from_remotes(sg, rule)
 
