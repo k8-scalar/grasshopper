@@ -6,6 +6,7 @@ from abc import ABC, abstractmethod
 from openstackfiles.security_group_operations import create_security_group_if_not_exists, attach_security_group_to_instance
 from locking.lockmanager2 import LockManager
 import network_mode
+import re
 import threading
 
 # Why a port-less allow entry (a NetworkPolicy rule without `ports`) gets no SG
@@ -14,6 +15,43 @@ PORTLESS_NATIVE = ("the policy rule lists no ports and this traffic is not VXLAN
                    "(same project in native mode, a CIDR peer, or PLS mode); Grasshopper never "
                    "opens an all-traffic rule. List ports, or run with --intra-project-encapsulation vxlan.")
 
+
+
+def _is_conflict(e: Exception) -> bool:
+    """True for Neutron's 409 "Security group rule already exists"."""
+    return getattr(e, "status_code", None) == 409 or "already exists" in str(e)
+
+
+def _neutron_rule_body(SG: SecurityGroup, rule: Rule) -> dict:
+    body = {
+        "direction": rule.traffic.direction,
+        "ethertype": "IPv4",
+        "protocol": rule.traffic.protocol,
+        "port_range_min": rule.traffic.port,
+        "port_range_max": rule.traffic.port,
+        "security_group_id": SG.id,
+    }
+    if isinstance(rule.target, CIDR):
+        body["remote_ip_prefix"] = rule.target.cidr
+    else:
+        body["remote_group_id"] = rule.target.id
+    return body
+
+
+def _find_neutron_rule_id(neutron, SG: SecurityGroup, rule: Rule) -> str | None:
+    """Id of the rule in SG that has rule's target and traffic, looked up in Neutron
+    itself (not in SG.remotes, the local cache), or None."""
+    body = _neutron_rule_body(SG, rule)
+    if isinstance(body.get("protocol"), str):
+        body["protocol"] = body["protocol"].lower()  # Neutron stores protocol names in lowercase
+    filters = {k: v for k, v in body.items() if v is not None}
+    found = neutron.list_security_group_rules(**filters).get("security_group_rules", [])
+    for r in found:
+        # Re-check every field, in case the server ignores a filter.
+        if all((r.get(k).lower() if k == "protocol" and isinstance(r.get(k), str) else r.get(k)) == v
+               for k, v in body.items()):
+            return r["id"]
+    return None
 
 
 class SecurityGroupModule(ABC):
@@ -27,12 +65,7 @@ class SecurityGroupModule(ABC):
     
     @staticmethod
     def add_rule_to_remotes(SG: SecurityGroup, rule: Rule) -> None:
-        if isinstance(rule.target, CIDR):
-            remote = {"remote_ip_prefix": rule.target.cidr}
-            target_desc = rule.target.cidr
-        else:
-            remote = {"remote_group_id": rule.target.id}
-            target_desc = rule.target.name
+        target_desc = rule.target.cidr if isinstance(rule.target, CIDR) else rule.target.name
 
         print(
             f"SGMod: Adding rule to {SG.name}, remote {target_desc}, port {rule.traffic.port}, type {rule.traffic.direction}"
@@ -43,21 +76,30 @@ class SecurityGroupModule(ABC):
         neutron = OpenStackClient.for_project(SG.project).get_neutron()
         try:
             created_rule = neutron.create_security_group_rule(
-                {
-                    "security_group_rule": {
-                        "direction": rule.traffic.direction,
-                        "ethertype": "IPv4",
-                        "protocol": rule.traffic.protocol,
-                        "port_range_min": rule.traffic.port,
-                        "port_range_max": rule.traffic.port,
-                        **remote,
-                        "security_group_id": SG.id,
-                    }
-                }
+                {"security_group_rule": _neutron_rule_body(SG, rule)}
             )
             rule.id = created_rule["security_group_rule"]["id"]
             SG.remotes.add(rule)
         except Exception as e:
+            # The rule is already in Neutron but not in SG.remotes (the local cache):
+            # another thread created it concurrently (locks are per label set, not per
+            # SG), or an earlier failure left the cache behind Neutron. The desired
+            # state holds, so adopt the existing rule instead of failing: a failure
+            # here aborts the caller's loop and leaves the remaining connections of
+            # a new pod or policy unconfigured.
+            if _is_conflict(e):
+                m = re.search(r"Rule id is ([0-9a-fA-F-]{36})", str(e))
+                rule_id = m.group(1) if m else None
+                if rule_id is None:
+                    try:
+                        rule_id = _find_neutron_rule_id(neutron, SG, rule)
+                    except Exception:
+                        rule_id = None
+                if rule_id is not None:
+                    print(f"SGMod: rule already in {SG.name} ({rule_id}), adopting it")
+                    rule.id = rule_id
+                    SG.remotes.add(rule)
+                    return
             raise Exception(f"There was a problem adding rule: {rule} to SG: {SG.name} ({SG.id})\n {e}")
 
     @staticmethod
@@ -68,12 +110,18 @@ class SecurityGroupModule(ABC):
                 if r.target == rule.target and r.traffic == rule.traffic:
                     rule.id = r.id
                     break
+        if rule.id is None:
+            # Not in the local cache: Neutron may still hold it (the cache fell behind,
+            # see add_rule_to_remotes). Delete it there too, or it lingers and makes
+            # a later add of the same rule conflict.
+            try:
+                rule.id = _find_neutron_rule_id(OpenStackClient.for_project(SG.project).get_neutron(), SG, rule)
+            except Exception as e:
+                print(f"SGMod: could not look up {rule} in Neutron for {SG.name}: {e}")
             if rule.id is None:
                 print(f"SGMod: {rule} not found in {SG.name}")
-                print("Existing rules are:")
-                for rule in SG.remotes:
-                    print(rule)
                 return
+            print(f"SGMod: {rule} not in the cache of {SG.name} but in Neutron ({rule.id})")
         print(f"SGMod: Removing rule {rule.id} from {SG.name}")
         neutron = OpenStackClient.for_project(SG.project).get_neutron()
         try:
