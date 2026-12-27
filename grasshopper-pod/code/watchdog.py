@@ -399,6 +399,20 @@ class WatchDog:
 
         return used_labelsets
 
+    @staticmethod
+    def _roll_back_new_pods(pods, configured) -> None:
+        """Undo a failed new-pod configuration in ClusterState: remove the pods and
+        the (label_set, node) map matches the failed call added. SG rules it already
+        created stay, both in Neutron and in SG.remotes, so a retry skips them and
+        only adds the missing ones."""
+        for label_set, node in configured:
+            entry = ClusterState().get_map_entry(label_set)
+            if entry is not None and node in entry.match_nodes:
+                ClusterState().remove_match_node_from_map_entry(label_set, node)
+        for pod in pods:
+            if pod in ClusterState().get_pods():
+                ClusterState().remove_pod(pod)
+
     def handle_new_pod(self, pod: Pod):
         # Get all involved labelsets.
         used_labelsets = WatchDog.get_involved_labelsets(pod)
@@ -415,14 +429,23 @@ class WatchDog:
             print(f"New pod: {pod.name}, on node: {pod.node.name}")
             ClusterState().add_pod(pod)
 
-            for label_set in filter(
-                lambda L: matching(L, pod), ClusterState().get_label_sets()
-            ):
-                map_entry = ClusterState().get_map_entry(label_set)
-                if map_entry is None or pod.node not in map_entry.match_nodes:
-                    # 'pod' is the first pod on n to match L
-                    ClusterState().add_match_node_to_map_entry(label_set, pod.node)
-                    self.matcher.SG_config_new_pod(label_set, pod.node)
+            configured = []  # (label_set, node) pairs this call added to the map
+            try:
+                for label_set in filter(
+                    lambda L: matching(L, pod), ClusterState().get_label_sets()
+                ):
+                    map_entry = ClusterState().get_map_entry(label_set)
+                    if map_entry is None or pod.node not in map_entry.match_nodes:
+                        # 'pod' is the first pod on n to match L
+                        ClusterState().add_match_node_to_map_entry(label_set, pod.node)
+                        configured.append((label_set, pod.node))
+                        self.matcher.SG_config_new_pod(label_set, pod.node)
+            except Exception:
+                # Undo the bookkeeping, so kopf's retry configures this pod again.
+                # Otherwise the retry stops at "already exists in the cluster" above
+                # and the connections after the failing one are never added.
+                WatchDog._roll_back_new_pods([pod], configured)
+                raise
             
         # print(ClusterState())
         print(f"[{threading.get_ident()}] Pod {pod.name} handled. Released locks for: {ClusterState.get_labelsets_string(used_labelsets)}")
@@ -488,19 +511,29 @@ class WatchDog:
 
         print(f"[{threading.get_ident()}] Handling batch of {len(pods)} new pod(s), locking {ClusterState.get_labelsets_string(involved_labelsets)} ...")
         with self.labelSetLockManager.lock_labelsets(involved_labelsets):
+            added = []
             for pod in pods:
                 if pod in ClusterState().get_pods():
                     continue
                 print(f"New pod: {pod.name}, on node: {pod.node.name}")
                 ClusterState().add_pod(pod)
+                added.append(pod)
 
-            for label_set, matched_pods in by_labelset.items():
-                map_entry = ClusterState().get_map_entry(label_set)
-                new_nodes = {pod.node for pod in matched_pods} - map_entry.match_nodes
-                for node in new_nodes:
-                    # 'node' is the first node in this batch to match label_set.
-                    ClusterState().add_match_node_to_map_entry(label_set, node)
-                    self.matcher.SG_config_new_pod(label_set, node)
+            configured = []
+            try:
+                for label_set, matched_pods in by_labelset.items():
+                    map_entry = ClusterState().get_map_entry(label_set)
+                    new_nodes = {pod.node for pod in matched_pods} - map_entry.match_nodes
+                    for node in new_nodes:
+                        # 'node' is the first node in this batch to match label_set.
+                        ClusterState().add_match_node_to_map_entry(label_set, node)
+                        configured.append((label_set, node))
+                        self.matcher.SG_config_new_pod(label_set, node)
+            except Exception:
+                # As in handle_new_pod: undo, so a retry (or the next reconcile pass)
+                # sees these pods as untracked and configures them again.
+                WatchDog._roll_back_new_pods(added, configured)
+                raise
 
         print(f"[{threading.get_ident()}] Batch of {len(pods)} new pod(s) handled. Released locks for: {ClusterState.get_labelsets_string(involved_labelsets)}")
 

@@ -31,6 +31,7 @@ What each one covers:
 | `verify_setup_gh_ordering.py` | `setup_gh()` attaches `default` before creating masterSG/workerSG, and never detaches it itself |
 | `verify_startup_detach_ordering.py` | `main_operator.py`'s `startup()`: processes every already-existing NetworkPolicy (bootstrap ones, e.g. Typha's, applied by `Deployment/install_grasshopper.sh` before this pod starts - see `Deployment/networkpolicies/`), then calls `detach_defaultSG()`, in that order (PNS mode only - never detaches in PLS mode) |
 | `verify_rule_dedup_across_policies.py` | `Rule`'s hash/eq contract (a fresh id=None rule must hash equal to an already-created same-target-and-traffic rule), and that two independent policies/pods converging on the same CIDR target on one node never both attempt to create the identical OpenStack rule |
+| `verify_sg_conflict_recovery.py` | A new pod's connections are all configured when Neutron rejects one create: a 409 "rule already exists" (rule in Neutron, not in the cache) adopts the existing rule; any other failure rolls the pod back in `handle_new_pod` / `handle_new_pods_batch`, so kopf's retry or the next reconcile pass configures it again; removing a rule missing from the cache deletes it in Neutron |
 
 ## `cluster/` - real OpenStack + Kubernetes cluster required
 
